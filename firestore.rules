@@ -1,0 +1,154 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function hasRole(role) {
+      return isSignedIn() && userDoc().role == role;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-:.]+$');
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['name', 'email', 'role'])
+        && data.keys().hasOnly(['name', 'email', 'role', 'studentId'])
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 120
+        && data.email is string && data.email.size() > 0 && data.email.size() <= 180
+        && data.role in ['STUDENT', 'STAFF', 'COUNSELOR']
+        && (!('studentId' in data) || data.studentId == null || (data.studentId is string && data.studentId.size() <= 32));
+    }
+
+    // Exact collection 1: users/{uid}
+    match /users/{uid} {
+      allow get: if isSignedIn() && request.auth.uid == uid;
+      allow create, update: if isSignedIn() && request.auth.uid == uid && isValidUser(request.resource.data);
+      allow list, delete: if false;
+    }
+
+    // Exact collection 2: students/{studentId}
+    match /students/{studentId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if isSignedIn() && isValidId(studentId)
+        && request.resource.data.keys().hasAll(['name', 'department', 'isActive'])
+        && request.resource.data.keys().hasOnly(['name', 'department', 'isActive'])
+        && request.resource.data.name is string && request.resource.data.name.size() <= 120
+        && request.resource.data.department is string && request.resource.data.department.size() <= 120
+        && request.resource.data.isActive is bool;
+      allow delete: if false;
+    }
+
+    // Exact collection 3: facilities/{facilityId}
+    match /facilities/{facilityId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if isSignedIn() && isValidId(facilityId)
+        && request.resource.data.keys().hasAll(['name', 'moduleType', 'minStudentIds', 'requiresPayment', 'holdMinutes', 'feeAmount'])
+        && request.resource.data.keys().hasOnly(['name', 'moduleType', 'minStudentIds', 'requiresPayment', 'holdMinutes', 'feeAmount'])
+        && request.resource.data.name is string && request.resource.data.name.size() <= 120
+        && request.resource.data.moduleType in ['AUDITORIUM', 'LIBRARY_SPORTS', 'COUNSELING']
+        && request.resource.data.minStudentIds is int
+        && request.resource.data.requiresPayment is bool
+        && request.resource.data.holdMinutes is int
+        && request.resource.data.feeAmount is number;
+      allow delete: if false;
+    }
+
+    // Exact collection 4: bookings/{bookingId}
+    // Counseling privacy enforced at the database layer:
+    // - Students can only read their own bookings.
+    // - STAFF can only read/check-in non-COUNSELING bookings.
+    // - COUNSELOR can read/approve/reject/check-in COUNSELING bookings.
+    match /bookings/{bookingId} {
+      allow get: if isSignedIn() && (
+        resource.data.requesterUid == request.auth.uid
+        || (hasRole('STAFF') && resource.data.moduleType != 'COUNSELING')
+        || (hasRole('COUNSELOR') && resource.data.moduleType == 'COUNSELING')
+      );
+
+      allow list: if isSignedIn() && (
+        resource.data.requesterUid == request.auth.uid
+        || (hasRole('STAFF') && resource.data.moduleType != 'COUNSELING')
+        || (hasRole('COUNSELOR') && resource.data.moduleType == 'COUNSELING')
+      );
+
+      allow create: if isSignedIn()
+        && request.resource.data.requesterUid == request.auth.uid
+        && request.resource.data.moduleType in ['AUDITORIUM', 'LIBRARY_SPORTS', 'COUNSELING']
+        && request.resource.data.status in ['HELD', 'PENDING_APPROVAL', 'CONFIRMED']
+        && (request.resource.data.moduleType != 'COUNSELING' || request.resource.data.status == 'PENDING_APPROVAL')
+        && request.resource.data.participantIds is list
+        && request.resource.data.participantIds.size() <= 20;
+
+      allow update: if isSignedIn() && (
+        // Requester confirming or expiring own auditorium hold
+        (resource.data.requesterUid == request.auth.uid
+          && resource.data.moduleType == 'AUDITORIUM'
+          && resource.data.status == 'HELD'
+          && request.resource.data.status in ['CONFIRMED', 'EXPIRED'])
+        // Lazy-expiry cleanup of an abandoned HELD booking when another user overwrites the expired lock
+        || (resource.data.status == 'HELD'
+          && resource.data.holdExpiresAt <= request.time
+          && request.resource.data.status == 'EXPIRED')
+        // Counselor approving/rejecting pending counseling requests
+        || (hasRole('COUNSELOR')
+          && resource.data.moduleType == 'COUNSELING'
+          && resource.data.status == 'PENDING_APPROVAL'
+          && request.resource.data.status in ['CONFIRMED', 'REJECTED'])
+        // Counselor check-in for confirmed counseling sessions
+        || (hasRole('COUNSELOR')
+          && resource.data.moduleType == 'COUNSELING'
+          && resource.data.status == 'CONFIRMED'
+          && request.resource.data.status == 'CHECKED_IN')
+        // Staff check-in for confirmed non-counseling bookings
+        || (hasRole('STAFF')
+          && resource.data.moduleType != 'COUNSELING'
+          && resource.data.status == 'CONFIRMED'
+          && request.resource.data.status == 'CHECKED_IN')
+      );
+
+      allow delete: if isSignedIn() && (
+        // Requester canceling their own active (non-checked-in) booking
+        (resource.data.requesterUid == request.auth.uid
+          && resource.data.status in ['HELD', 'PENDING_APPROVAL', 'CONFIRMED'])
+        // Staff one-click demo reset (isolated from COUNSELING records)
+        || (hasRole('STAFF') && resource.data.moduleType != 'COUNSELING')
+      );
+    }
+
+    // Exact collection 5: slotLocks/{facilityId}_{date}_{slotId}
+    match /slotLocks/{lockId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn()
+        && request.resource.data.keys().hasAll(['bookingId', 'status', 'holdExpiresAt'])
+        && request.resource.data.keys().hasOnly(['bookingId', 'status', 'holdExpiresAt'])
+        && request.resource.data.status in ['HELD', 'CONFIRMED'];
+      allow update: if isSignedIn()
+        && request.resource.data.keys().hasAll(['bookingId', 'status', 'holdExpiresAt'])
+        && request.resource.data.keys().hasOnly(['bookingId', 'status', 'holdExpiresAt'])
+        && request.resource.data.status in ['HELD', 'CONFIRMED']
+        && (
+          resource.data.bookingId == request.resource.data.bookingId
+          || (resource.data.status == 'HELD' && resource.data.holdExpiresAt <= request.time)
+        );
+      allow delete: if isSignedIn() && (
+        resource.data.status == 'HELD'
+        || hasRole('STAFF')
+        || (
+          exists(/databases/$(database)/documents/bookings/$(resource.data.bookingId))
+          && get(/databases/$(database)/documents/bookings/$(resource.data.bookingId)).data.requesterUid == request.auth.uid
+        )
+      );
+    }
+  }
+}
