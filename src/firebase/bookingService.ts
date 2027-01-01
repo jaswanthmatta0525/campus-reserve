@@ -1009,21 +1009,50 @@ export async function lookupBookingForCheckIn(params: {
     return null;
   }
 
-  const q = query(
-    collection(db, 'bookings'),
-    where('referenceCode', '==', normalizedCode),
-    limit(1)
-  );
-  const snapshot = await getDocs(q);
-  if (snapshot.empty) {
-    return null;
+  if (params.role === 'COUNSELOR') {
+    const q = query(
+      collection(db, 'bookings'),
+      where('moduleType', '==', 'COUNSELING'),
+      where('referenceCode', '==', normalizedCode),
+      limit(1)
+    );
+    const snapshot = await getDocs(q);
+    if (snapshot.empty) {
+      return null;
+    }
+    const booking = mapBookingDoc(snapshot.docs[0].id, snapshot.docs[0].data());
+    return canRoleCheckInBooking(params.role, booking) ? booking : null;
   }
 
-  const booking = mapBookingDoc(snapshot.docs[0].id, snapshot.docs[0].data());
-  if (!canRoleCheckInBooking(params.role, booking)) {
-    return null;
+  if (params.role === 'STAFF') {
+    const [audSnap, libSportsSnap] = await Promise.all([
+      getDocs(
+        query(
+          collection(db, 'bookings'),
+          where('moduleType', '==', 'AUDITORIUM'),
+          where('referenceCode', '==', normalizedCode),
+          limit(1)
+        )
+      ),
+      getDocs(
+        query(
+          collection(db, 'bookings'),
+          where('moduleType', '==', 'LIBRARY_SPORTS'),
+          where('referenceCode', '==', normalizedCode),
+          limit(1)
+        )
+      ),
+    ]);
+
+    const matchedDoc = audSnap.docs[0] ?? libSportsSnap.docs[0];
+    if (!matchedDoc) {
+      return null;
+    }
+    const booking = mapBookingDoc(matchedDoc.id, matchedDoc.data());
+    return canRoleCheckInBooking(params.role, booking) ? booking : null;
   }
-  return booking;
+
+  return null;
 }
 
 export async function performCheckIn(params: {
